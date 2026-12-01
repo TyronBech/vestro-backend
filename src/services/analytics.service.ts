@@ -40,8 +40,7 @@ export class AnalyticsService {
         } else if (
           node.type === 'EMERGENCY_FUND' ||
           node.type === 'SAVINGS_VAULT' ||
-          node.type === 'PERSONAL_GOAL' ||
-          node.type === 'CREDIT_BUFFER'
+          node.type === 'PERSONAL_GOAL'
         ) {
           totalSavings += node.balance;
         }
