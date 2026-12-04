@@ -5,7 +5,7 @@ import { CoreNetworkRepositoryPg } from '../infrastructure/db/core-network.repos
 import { CashFlowRepositoryPg } from '../infrastructure/db/cash-flow.repository.pg';
 import { SweepLogRepositoryPg } from '../infrastructure/db/sweep-log.repository.pg';
 import { logger } from '../utils/logger';
-import { getAnalyticsMonths } from './analytics-periods';
+import { getAnalyticsMonths, getAnalyticsPeriod } from './analytics-periods';
 
 const budgetConfigRepo = new BudgetConfigRepositoryPg();
 const macroAssetRepo = new MacroAssetRepositoryPg();
@@ -53,15 +53,14 @@ export class AnalyticsService {
       // Group cash flows by Year-Month
       const cashFlowMap = new Map<string, { inflows: number; outflows: number }>();
       for (const cf of cashFlows) {
-        const date = new Date(cf.createdAt);
-        const key = `${date.getFullYear()}-${date.getMonth()}`;
-        const current = cashFlowMap.get(key) || { inflows: 0, outflows: 0 };
+        const period = getAnalyticsPeriod(cf.createdAt);
+        const current = cashFlowMap.get(period) || { inflows: 0, outflows: 0 };
         if (cf.type === 'INFLOW') {
           current.inflows += cf.amount;
         } else {
           current.outflows += cf.amount;
         }
-        cashFlowMap.set(key, current);
+        cashFlowMap.set(period, current);
       }
 
       // 4. Reconstruct net worth history retrospectively
@@ -79,9 +78,7 @@ export class AnalyticsService {
 
       // Calculate backwards starting from the current month.
       for (let i = months.length - 1; i >= 0; i--) {
-        const m = months[i]!;
-        const key = `${m.year}-${m.monthIdx}`;
-        const actualCf = cashFlowMap.get(key);
+        const actualCf = cashFlowMap.get(months[i]!.period);
 
         let inflow = 0;
         let outflow = 0;
@@ -123,16 +120,14 @@ export class AnalyticsService {
       // Group sweep logs by Year-Month
       const sweepMap = new Map<string, number>();
       for (const log of sweepLogs) {
-        const date = new Date(log.sweptAt);
-        const key = `${date.getFullYear()}-${date.getMonth()}`;
-        const currentAmount = sweepMap.get(key) || 0;
-        sweepMap.set(key, currentAmount + log.amount);
+        const period = getAnalyticsPeriod(log.sweptAt);
+        const currentAmount = sweepMap.get(period) || 0;
+        sweepMap.set(period, currentAmount + log.amount);
       }
 
       // Construct 6-month sweep trend
       const sweepTrend = months.map((m) => {
-        const key = `${m.year}-${m.monthIdx}`;
-        const amount = sweepMap.get(key) || 0;
+        const amount = sweepMap.get(m.period) || 0;
         return {
           month: m.label,
           period: m.period,
