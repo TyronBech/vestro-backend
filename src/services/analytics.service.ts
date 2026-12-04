@@ -5,6 +5,7 @@ import { CoreNetworkRepositoryPg } from '../infrastructure/db/core-network.repos
 import { CashFlowRepositoryPg } from '../infrastructure/db/cash-flow.repository.pg';
 import { SweepLogRepositoryPg } from '../infrastructure/db/sweep-log.repository.pg';
 import { logger } from '../utils/logger';
+import { getAnalyticsMonths } from './analytics-periods';
 
 const budgetConfigRepo = new BudgetConfigRepositoryPg();
 const macroAssetRepo = new MacroAssetRepositoryPg();
@@ -47,16 +48,7 @@ export class AnalyticsService {
       }
 
       // 3. Formulate the last 6 calendar months
-      const months: { label: string; year: number; monthIdx: number }[] = [];
-      for (let i = 5; i >= 0; i--) {
-        const d = new Date();
-        d.setMonth(d.getMonth() - i);
-        months.push({
-          label: d.toLocaleString('en-US', { month: 'short' }),
-          year: d.getFullYear(),
-          monthIdx: d.getMonth(),
-        });
-      }
+      const months = getAnalyticsMonths(new Date());
 
       // Group cash flows by Year-Month
       const cashFlowMap = new Map<string, { inflows: number; outflows: number }>();
@@ -85,8 +77,8 @@ export class AnalyticsService {
 
       const calculatedPoints: { balance: number; inflow: number; outflow: number }[] = [];
 
-      // Calculate backwards starting from the current month (index 5)
-      for (let i = 5; i >= 0; i--) {
+      // Calculate backwards starting from the current month.
+      for (let i = months.length - 1; i >= 0; i--) {
         const m = months[i]!;
         const key = `${m.year}-${m.monthIdx}`;
         const actualCf = cashFlowMap.get(key);
@@ -117,11 +109,13 @@ export class AnalyticsService {
       // Build the response trends
       const netWorthTrend = months.map((m, i) => ({
         month: m.label,
+        period: m.period,
         balance: Math.max(0, calculatedPoints[i]!.balance),
       }));
 
       const cashFlowTrend = months.map((m, i) => ({
         month: m.label,
+        period: m.period,
         inflow: calculatedPoints[i]!.inflow,
         outflow: calculatedPoints[i]!.outflow,
       }));
@@ -141,6 +135,7 @@ export class AnalyticsService {
         const amount = sweepMap.get(key) || 0;
         return {
           month: m.label,
+          period: m.period,
           amount,
         };
       });
