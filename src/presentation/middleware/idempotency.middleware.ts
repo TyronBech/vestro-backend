@@ -56,13 +56,21 @@ export const idempotencyMiddleware = (req: Request, res: Response, next: NextFun
   const originalJson = res.json;
   const originalSend = res.send;
 
-  res.json = function (body: any): Response {
+  const cacheResponse = (body: unknown) => {
+    if (res.locals.releaseIdempotencyKey) {
+      cache.delete(key);
+      return;
+    }
     cache.set(key, {
       status: 'completed',
       statusCode: res.statusCode,
       responseBody: body,
       createdAt: Date.now()
     });
+  };
+
+  res.json = function (body: any): Response {
+    cacheResponse(body);
     return originalJson.call(this, body);
   };
 
@@ -74,12 +82,7 @@ export const idempotencyMiddleware = (req: Request, res: Response, next: NextFun
       }
     } catch {}
 
-    cache.set(key, {
-      status: 'completed',
-      statusCode: res.statusCode,
-      responseBody: parsedBody,
-      createdAt: Date.now()
-    });
+    cacheResponse(parsedBody);
     return originalSend.call(this, body);
   };
 
