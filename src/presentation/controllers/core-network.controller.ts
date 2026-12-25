@@ -30,6 +30,10 @@ export class CoreNetworkController {
         case 'EXCEEDS_LIMIT':
           res.status(400).json({ error: 'Percentage allocation exceeds the parent limits (or 100% for root nodes)' });
           break;
+        case 'CONFLICT':
+          res.locals.releaseIdempotencyKey = true;
+          res.status(409).json({ error: 'The network changed while saving. Please try again.' });
+          break;
         default:
           res.status(500).json({ error: 'Internal server error' });
       }
@@ -49,8 +53,24 @@ export class CoreNetworkController {
         case 'NOT_FOUND':
           res.status(404).json({ error: 'Node not found' });
           break;
+        case 'MACRO_ASSET_NOT_FOUND':
+          res.status(404).json({ error: 'Macro asset not found' });
+          break;
+        case 'PARENT_NOT_FOUND':
+          res.status(404).json({ error: 'Parent node not found' });
+          break;
+        case 'INVALID_PARENT':
+          res.status(400).json({ error: 'Select a parent outside this node’s branch.' });
+          break;
         case 'EXCEEDS_LIMIT':
           res.status(400).json({ error: 'Percentage allocation exceeds the parent limits (or 100% for root nodes)' });
+          break;
+        case 'BELOW_CHILD_ALLOCATION':
+          res.status(400).json({ error: 'Allocation must cover the percentages already assigned to child nodes.' });
+          break;
+        case 'CONFLICT':
+          res.locals.releaseIdempotencyKey = true;
+          res.status(409).json({ error: 'The network changed while saving. Please try again.' });
           break;
         default:
           res.status(500).json({ error: 'Internal server error' });
