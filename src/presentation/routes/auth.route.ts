@@ -1,9 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { AuthController } from '../controllers/auth.controller';
-import { authRateLimiter } from '../middleware/rate-limiter.middleware';
+import { authRateLimiter, googlePkceRateLimiter } from '../middleware/rate-limiter.middleware';
 import { authenticateJWT } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate';
-import { signupSchema, loginSchema, verify2faSchema, verifySupabaseSchema, enableBiometricsSchema, biometricLoginSchema, forgotPasswordSchema, resetPasswordSchema } from '../schemas/auth.schema';
+import { signupSchema, loginSchema, verify2faSchema, loginWith2faSchema, verifySupabaseSchema, enableBiometricsSchema, biometricLoginSchema, forgotPasswordSchema, resetPasswordSchema, updatePasswordSchema, linkGoogleSchema } from '../schemas/auth.schema';
 
 export const authRouter = Router();
 
@@ -20,9 +20,18 @@ authRouter.get('/login', (req: Request, res: Response): void => {
 authRouter.post('/2fa/generate', authenticateJWT, authRateLimiter, AuthController.generate2fa);
 authRouter.post('/2fa/enable', authenticateJWT, authRateLimiter, validate(verify2faSchema), AuthController.enable2fa);
 authRouter.post('/2fa/disable', authenticateJWT, authRateLimiter, AuthController.disable2fa);
-authRouter.post('/2fa/login', authRateLimiter, validate(verify2faSchema), AuthController.loginWith2fa);
+authRouter.post('/2fa/login', authRateLimiter, (req, res, next) => {
+  if (req.body?.userId && !req.body.challengeId) {
+    res.status(426).json({ errors: [{ code: 'UPDATE_REQUIRED', message: 'Update Vestro to continue with authenticator verification.' }] });
+    return;
+  }
+  next();
+}, validate(loginWith2faSchema), AuthController.loginWith2fa);
 
+authRouter.post('/google/pkce', googlePkceRateLimiter, AuthController.createGooglePkce);
+authRouter.post('/google/link', authRateLimiter, authenticateJWT, validate(linkGoogleSchema), AuthController.linkGoogle);
 authRouter.post('/supabase/verify', authRateLimiter, validate(verifySupabaseSchema), AuthController.verifySupabase);
+authRouter.put('/password', authRateLimiter, authenticateJWT, validate(updatePasswordSchema), AuthController.updatePassword);
 authRouter.post('/biometrics/enable', authenticateJWT, authRateLimiter, validate(enableBiometricsSchema), AuthController.enableBiometrics);
 authRouter.post('/biometrics/disable', authenticateJWT, authRateLimiter, AuthController.disableBiometrics);
 authRouter.post('/biometrics/login', authRateLimiter, validate(biometricLoginSchema), AuthController.biometricLogin);

@@ -11,6 +11,7 @@ model User {
   email        String  @unique
   name         String?
   passwordHash String?
+  supabaseUserId String? @unique
   avatarUrl    String?
 
   // ── 2FA (Google Authenticator / TOTP) ──
@@ -45,6 +46,17 @@ model User {
   pushTokens    PushToken[]
   notifications Notification[]
   luxuryItems   LuxuryItem[]
+  authChallenges AuthChallenge[]
+}
+
+model AuthChallenge {
+  tokenHash String   @id
+  userId    String
+  expiresAt DateTime
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 model BudgetConfig {
