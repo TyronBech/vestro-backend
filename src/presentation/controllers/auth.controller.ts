@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import { AuthService } from '../../services/auth.service';
+import type { AuthenticatedRequest } from '../middleware/auth.middleware';
 import qrcode from 'qrcode';
 import { logger } from '../../utils/logger';
 
@@ -75,7 +77,10 @@ export class AuthController {
     const result = await AuthService.loginWith2fa(req.body);
     if (!result.ok) {
       logger.error(`Failed to login with 2FA, Error: ${result.error}`);
-      res.status(401).json({ errors: [{ code: result.error, message: 'Invalid 2FA token' }] });
+      const expired = result.error === 'INVALID_CHALLENGE';
+      res.status(expired ? 409 : result.error === 'DB_ERROR' ? 500 : 401).json({
+        errors: [{ code: result.error, message: expired ? 'Verification expired. Choose an authentication method again.' : 'Could not verify your authenticator code.' }],
+      });
       return;
     }
     logger.info(`Login with 2FA request successful`);
@@ -87,11 +92,53 @@ export class AuthController {
     const result = await AuthService.verifySupabaseLogin(req.body);
     if (!result.ok) {
       logger.error(`Failed to verify Supabase, Error: ${result.error}`);
-      res.status(401).json({ errors: [{ code: result.error, message: 'Invalid Supabase token' }] });
+      res.status(result.error === 'DB_ERROR' ? 500 : 401).json({ errors: [{ code: result.error,
+        message: result.error === 'GOOGLE_LINK_REQUIRED' ? 'Sign in with your email and password, then link Google in Profile.' :
+          result.error === 'ACCOUNT_MISMATCH' ? 'Choose the Google account you use for this Vestro account.' : 'Could not verify Google sign-in.' }] });
       return;
     }
     logger.info(`Verify Supabase request successful`);
     res.status(200).json({ data: result.value });
+  }
+
+  static createGooglePkce(_req: Request, res: Response): void {
+    // Native clients without WebCrypto still use a securely generated S256 verifier.
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ data: { verifier, challenge } });
+  }
+
+  static async updatePassword(req: AuthenticatedRequest, res: Response): Promise<void> {
+    if (!req.user) {
+      res.status(401).json({ errors: [{ code: 'UNAUTHORIZED', message: 'Sign in to update your password.' }] });
+      return;
+    }
+    AuthController.sendSecurityUpdate(res, await AuthService.updatePassword(req.user.id, req.body));
+  }
+
+  static async linkGoogle(req: AuthenticatedRequest, res: Response): Promise<void> {
+    if (!req.user) {
+      res.status(401).json({ errors: [{ code: 'UNAUTHORIZED', message: 'Sign in to link your Google account.' }] });
+      return;
+    }
+    AuthController.sendSecurityUpdate(res, await AuthService.linkGoogleAccount(req.user.id, req.body));
+  }
+
+  private static sendSecurityUpdate(res: Response, result: Awaited<ReturnType<typeof AuthService.updatePassword>>): void {
+    if (result.ok) {
+      res.json({ data: result.value });
+      return;
+    }
+    const messages = {
+      INVALID_CREDENTIALS: 'Could not verify your credentials. Confirm your current password or verify with Google again.',
+      ACCOUNT_MISMATCH: 'Choose the Google account you use for this Vestro account.',
+      INVALID_AUTHENTICATOR_CODE: 'Enter a valid authenticator code.',
+      PASSWORD_STATE_CHANGED: 'Your security settings changed. Reopen this form and try again.',
+      DB_ERROR: 'Could not update security settings. Try again.',
+    };
+    const status = result.error === 'DB_ERROR' ? 500 : result.error === 'PASSWORD_STATE_CHANGED' ? 409 : 403;
+    res.status(status).json({ errors: [{ code: result.error, message: messages[result.error] }] });
   }
 
   static async enableBiometrics(req: any, res: Response): Promise<void> {

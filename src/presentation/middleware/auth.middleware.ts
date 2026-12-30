@@ -20,7 +20,7 @@ export const authenticateJWT = (req: AuthenticatedRequest, res: Response, next: 
   if (authHeader) {
     const token = authHeader.split(' ')[1] as string;
 
-    logger.info(`Token verification started for user: ${token}`);
+    logger.info('Token verification started');
 
     jwt.verify(token, JWT_SECRET, (err: any, decoded: any) => {
       if (err) {
@@ -45,7 +45,7 @@ export const authenticateJWT = (req: AuthenticatedRequest, res: Response, next: 
           { expiresIn: JWT_EXPIRES_IN }
         );
 
-        logger.info(`Token refreshed for user: ${newToken}`);
+        logger.info('Session token refreshed');
         res.setHeader('x-refreshed-token', newToken);
         res.setHeader('Access-Control-Expose-Headers', 'x-refreshed-token');
       }

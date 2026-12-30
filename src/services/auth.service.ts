@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { generateSecret, generateURI, verify } from 'otplib';
 import { z } from 'zod';
+import type { User } from '@prisma/client';
 import { supabase } from '../config/supabase';
 import { logger } from '../utils/logger';
 
@@ -18,12 +19,43 @@ import {
   biometricLoginSchema,
   forgotPasswordSchema,
   resetPasswordSchema,
+  loginWith2faSchema,
+  updatePasswordSchema,
+  linkGoogleSchema,
 } from '../presentation/schemas/auth.schema';
+import { toSafeUser } from './safe-user';
 
 const JWT_SECRET = env.JWT_SECRET;
 const JWT_EXPIRES_IN = env.JWT_EXPIRES_IN as any;
 
 const userRepo = new UserRepositoryPg();
+const AUTH_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const hashChallenge = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
+
+type AuthResponse = { user: ReturnType<typeof toSafeUser>; token: string; requires2fa?: never } |
+  { user: Pick<User, 'id' | 'email'>; token: ''; requires2fa: true; challengeId: string };
+type PasswordUpdateError = 'INVALID_CREDENTIALS' | 'ACCOUNT_MISMATCH' | 'INVALID_AUTHENTICATOR_CODE' |
+  'PASSWORD_STATE_CHANGED' | 'DB_ERROR';
+
+async function verifyGoogleUser(supabaseToken: string, requireFresh: boolean) {
+  const { data, error } = await supabase.auth.getUser(supabaseToken);
+  if (error || !data.user || data.user.app_metadata.provider !== 'google') return null;
+
+  // Supabase verified this exact bearer token before we inspect its claims.
+  const claims = jwt.decode(supabaseToken);
+  if (!claims || typeof claims === 'string' || claims.sub !== data.user.id || !Array.isArray(claims.amr)) return null;
+  const oauth = claims.amr.find((method) => method.method === 'oauth' && typeof method.timestamp === 'number');
+  if (!oauth) return null;
+  const ageMs = Date.now() - oauth.timestamp * 1000;
+  if (requireFresh && (ageMs < -5000 || ageMs > AUTH_CHALLENGE_TTL_MS)) return null;
+
+  const email = data.user.email_confirmed_at ? data.user.email : undefined;
+  return { id: data.user.id, email, name: data.user.user_metadata?.full_name as string | undefined };
+}
+
+function isUniqueConflict(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002';
+}
 
 export class AuthService {
   // ── Email / Password ────────────────────────────────────────────────────────
@@ -67,7 +99,7 @@ export class AuthService {
 
       const token = this.generateToken(user.id, user.email, false);
       logger.info(`Signup service completed successfully for user: ${input.email}`);
-      return ok({ user, token });
+      return ok({ user: toSafeUser(user), token });
     } catch (error) {
       logger.error(`Signup service DB_ERROR for email ${input.email}:`, error);
       return err('DB_ERROR');
@@ -81,11 +113,11 @@ export class AuthService {
    */
   static async login(
     input: z.infer<typeof loginSchema>['body'],
-  ): Promise<Result<{ user?: any; token?: string; requires2fa?: boolean }, 'INVALID_CREDENTIALS' | 'DB_ERROR'>> {
+  ): Promise<Result<AuthResponse, 'INVALID_CREDENTIALS' | 'DB_ERROR'>> {
     try {
       logger.info(`Executing login service for email: ${input.email}`);
       const user = await userRepo.findByEmail(input.email);
-      if (!user || !user.passwordHash) {
+      if (!user || !user.passwordHash || (input.expectedUserId && user.id !== input.expectedUserId)) {
         logger.warn(`Login failed: User not found or no password hash for email: ${input.email}`);
         return err('INVALID_CREDENTIALS');
       }
@@ -96,16 +128,7 @@ export class AuthService {
         return err('INVALID_CREDENTIALS');
       }
 
-      await userRepo.update(user.id, { lastActiveAt: new Date() });
-
-      if (user.is2FAEnabled) {
-        logger.info(`Login service requiring 2FA for user: ${input.email}`);
-        return ok({ user: { id: user.id, email: user.email }, token: '', requires2fa: true });
-      }
-
-      const token = this.generateToken(user.id, user.email, false);
-      logger.info(`Login service completed successfully for user: ${input.email}`);
-      return ok({ user, token });
+      return ok(await this.completePrimaryAuthentication(user));
     } catch (error) {
       logger.error(`Login service DB_ERROR for email ${input.email}:`, error);
       return err('DB_ERROR');
@@ -120,26 +143,24 @@ export class AuthService {
    */
   static async verifySupabaseLogin(
     input: z.infer<typeof verifySupabaseSchema>['body'],
-  ): Promise<Result<{ user?: any; token?: string; requires2fa?: boolean }, 'INVALID_CREDENTIALS' | 'DB_ERROR'>> {
+  ): Promise<Result<AuthResponse, 'INVALID_CREDENTIALS' | 'ACCOUNT_MISMATCH' | 'GOOGLE_LINK_REQUIRED' | 'DB_ERROR'>> {
     try {
-      logger.info(`Executing verifySupabaseLogin service`);
-      const { data, error } = await supabase.auth.getUser(input.supabaseToken);
-      if (error || !data.user) {
-        logger.warn(`verifySupabaseLogin failed: Invalid token or user not found. Error: ${error?.message}`);
-        return err('INVALID_CREDENTIALS');
-      }
+      const google = await verifyGoogleUser(input.supabaseToken, Boolean(input.expectedUserId));
+      if (!google) return err('INVALID_CREDENTIALS');
 
-      const sbUser = data.user;
-      const email = sbUser.email || '';
-      const fullName = sbUser.user_metadata?.full_name ?? '';
+      let user = await userRepo.findBySupabaseUserId(google.id);
+      if (!user && google.email) user = await userRepo.findByEmail(google.email);
+      if (input.expectedUserId && user?.id !== input.expectedUserId) return err('ACCOUNT_MISMATCH');
+      if (user?.supabaseUserId && user.supabaseUserId !== google.id) return err('ACCOUNT_MISMATCH');
+      if (user?.passwordHash && !user.supabaseUserId) return err('GOOGLE_LINK_REQUIRED');
 
-      let user = await userRepo.findByEmail(email);
       if (!user) {
-        logger.info(`Creating new user from Supabase login: ${email}`);
+        if (!google.email) return err('INVALID_CREDENTIALS');
         try {
           user = await userRepo.create({
-            email,
-            name: fullName || 'User',
+            email: google.email,
+            name: google.name || 'User',
+            supabaseUserId: google.id,
           });
 
           // Automatically create a default BudgetConfig for the new OAuth user
@@ -153,31 +174,101 @@ export class AuthService {
             investmentsRate: 0.10,
             cashAmount: 0,
           });
-        } catch (dbError: any) {
-          if (dbError.code === 'P2002') {
-            logger.info(`Concurrent user creation detected for ${email}, retrieving existing user.`);
-            user = await userRepo.findByEmail(email);
-            if (!user) throw dbError;
-          } else {
-            throw dbError;
-          }
+        } catch (error) {
+          if (!isUniqueConflict(error)) throw error;
+          user = await userRepo.findBySupabaseUserId(google.id);
+          if (!user) return err('ACCOUNT_MISMATCH');
         }
       }
 
-      await userRepo.update(user.id, { lastActiveAt: new Date() });
-
-      if (user.is2FAEnabled) {
-        logger.info(`verifySupabaseLogin requiring 2FA for user: ${email}`);
-        return ok({ user: { id: user.id, email: user.email }, token: '', requires2fa: true });
+      if (!user.supabaseUserId && !user.passwordHash) {
+        user = await userRepo.linkGoogleAccount(user, google.id);
+        if (!user) return err('ACCOUNT_MISMATCH');
       }
 
-      const token = this.generateToken(user.id, user.email, false);
-      logger.info(`verifySupabaseLogin service completed successfully for user: ${email}`);
-      return ok({ user, token });
+      return ok(await this.completePrimaryAuthentication(user));
     } catch (error) {
-      logger.error(`verifySupabaseLogin service DB_ERROR:`, error);
+      if (isUniqueConflict(error)) return err('ACCOUNT_MISMATCH');
+      logger.error('Google authentication failed with a database error');
       return err('DB_ERROR');
     }
+  }
+
+  static async updatePassword(
+    userId: string,
+    input: z.infer<typeof updatePasswordSchema>['body'],
+  ): Promise<Result<ReturnType<typeof toSafeUser>, PasswordUpdateError>> {
+    try {
+      if (input.expectedUserId !== userId) return err('ACCOUNT_MISMATCH');
+      const user = await userRepo.findById(userId);
+      if (!user) return err('INVALID_CREDENTIALS');
+      let googleId = user.supabaseUserId;
+
+      if (input.method === 'google') {
+        const google = await verifyGoogleUser(input.supabaseToken, true);
+        if (!google) return err('INVALID_CREDENTIALS');
+        const matches = googleId ? googleId === google.id : !user.passwordHash && user.email === google.email;
+        if (!matches) return err('ACCOUNT_MISMATCH');
+        googleId = google.id;
+      } else if (!user.passwordHash || !await bcrypt.compare(input.currentPassword, user.passwordHash)) {
+        return err('INVALID_CREDENTIALS');
+      }
+
+      if (!await this.verifyAuthenticator(user, input.authenticatorCode)) {
+        return err('INVALID_AUTHENTICATOR_CODE');
+      }
+
+      const passwordHash = await bcrypt.hash(input.newPassword, 10);
+      const updated = await userRepo.changePassword(user, passwordHash, googleId);
+      return updated ? ok(toSafeUser(updated)) : err('PASSWORD_STATE_CHANGED');
+    } catch (error) {
+      if (isUniqueConflict(error)) return err('ACCOUNT_MISMATCH');
+      logger.error('Password update failed with a database error');
+      return err('DB_ERROR');
+    }
+  }
+
+  static async linkGoogleAccount(
+    userId: string,
+    input: z.infer<typeof linkGoogleSchema>['body'],
+  ): Promise<Result<ReturnType<typeof toSafeUser>, PasswordUpdateError>> {
+    try {
+      if (input.expectedUserId !== userId) return err('ACCOUNT_MISMATCH');
+      const user = await userRepo.findById(userId);
+      if (!user?.passwordHash || !await bcrypt.compare(input.currentPassword, user.passwordHash)) {
+        return err('INVALID_CREDENTIALS');
+      }
+
+      const google = await verifyGoogleUser(input.supabaseToken, true);
+      if (!google) return err('INVALID_CREDENTIALS');
+      if (user.supabaseUserId ? user.supabaseUserId !== google.id : user.email !== google.email) {
+        return err('ACCOUNT_MISMATCH');
+      }
+      if (!await this.verifyAuthenticator(user, input.authenticatorCode)) return err('INVALID_AUTHENTICATOR_CODE');
+
+      const linked = user.supabaseUserId ? user : await userRepo.linkGoogleAccount(user, google.id);
+      return linked ? ok(toSafeUser(linked)) : err('PASSWORD_STATE_CHANGED');
+    } catch (error) {
+      if (isUniqueConflict(error)) return err('ACCOUNT_MISMATCH');
+      logger.error('Google account linking failed');
+      return err('DB_ERROR');
+    }
+  }
+
+  private static async verifyAuthenticator(user: User, code?: string): Promise<boolean> {
+    if (!user.is2FAEnabled) return true;
+    if (!code || !user.twoFactorSecret) return false;
+    return (await verify({ token: code, secret: user.twoFactorSecret })).valid;
+  }
+
+  private static async completePrimaryAuthentication(user: User): Promise<AuthResponse> {
+    if (user.is2FAEnabled) {
+      const challengeId = crypto.randomBytes(32).toString('hex');
+      await userRepo.createAuthChallenge(hashChallenge(challengeId), user.id, new Date(Date.now() + AUTH_CHALLENGE_TTL_MS));
+      return { user: { id: user.id, email: user.email }, requires2fa: true, challengeId, token: '' };
+    }
+    const updated = await userRepo.update(user.id, { lastActiveAt: new Date() });
+    return { user: toSafeUser(updated), token: this.generateToken(updated.id, updated.email, false) };
   }
 
   // ── Google Authenticator (TOTP / 2FA) ───────────────────────────────────────
@@ -226,7 +317,7 @@ export class AuthService {
         return err('USER_NOT_FOUND');
       }
 
-      const isValid = verify({ token: input.token, secret: user.twoFactorSecret });
+      const { valid: isValid } = await verify({ token: input.token, secret: user.twoFactorSecret });
       if (!isValid) {
         logger.warn(`verifyAndEnable2fa failed: Invalid token for userId: ${input.userId}`);
         return err('INVALID_TOKEN');
@@ -247,29 +338,23 @@ export class AuthService {
    * @param input Validated 2FA login payload
    */
   static async loginWith2fa(
-    input: z.infer<typeof verify2faSchema>['body'],
-  ): Promise<Result<{ user: any; token: string }, 'USER_NOT_FOUND' | 'INVALID_TOKEN' | 'DB_ERROR'>> {
+    input: z.infer<typeof loginWith2faSchema>['body'],
+  ): Promise<Result<{ user: ReturnType<typeof toSafeUser>; token: string }, 'INVALID_CHALLENGE' | 'INVALID_TOKEN' | 'DB_ERROR'>> {
     try {
-      logger.info(`Executing loginWith2fa service for userId: ${input.userId}`);
-      const user = await userRepo.findById(input.userId);
-      if (!user || !user.twoFactorSecret || !user.is2FAEnabled) {
-        logger.warn(`loginWith2fa failed: User not found or 2FA disabled for userId: ${input.userId}`);
-        return err('USER_NOT_FOUND');
-      }
+      const tokenHash = hashChallenge(input.challengeId);
+      const challenge = await userRepo.findAuthChallenge(tokenHash);
+      if (!challenge || challenge.expiresAt.getTime() <= Date.now()) return err('INVALID_CHALLENGE');
+      const { user } = challenge;
+      if (!user.twoFactorSecret || !user.is2FAEnabled) return err('INVALID_CHALLENGE');
 
-      const isValid = verify({ token: input.token, secret: user.twoFactorSecret });
-      if (!isValid) {
-        logger.warn(`loginWith2fa failed: Invalid token for userId: ${input.userId}`);
-        return err('INVALID_TOKEN');
-      }
+      const { valid } = await verify({ token: input.token, secret: user.twoFactorSecret });
+      if (!valid) return err('INVALID_TOKEN');
+      if (!await userRepo.consumeAuthChallenge(tokenHash, user)) return err('INVALID_CHALLENGE');
 
-      await userRepo.update(user.id, { lastActiveAt: new Date() });
-
-      const token = this.generateToken(user.id, user.email, true);
-      logger.info(`loginWith2fa service completed successfully for userId: ${input.userId}`);
-      return ok({ user, token });
-    } catch (error) {
-      logger.error(`loginWith2fa service DB_ERROR for userId ${input.userId}:`, error);
+      const updated = await userRepo.update(user.id, { lastActiveAt: new Date() });
+      return ok({ user: toSafeUser(updated), token: this.generateToken(updated.id, updated.email, true) });
+    } catch {
+      logger.error('Authenticator challenge could not be completed');
       return err('DB_ERROR');
     }
   }
@@ -388,7 +473,7 @@ export class AuthService {
 
       const token = this.generateToken(user.id, user.email, user.is2FAEnabled);
       logger.info(`biometricLogin service completed successfully for userId: ${input.userId}`);
-      return ok({ user, token });
+      return ok({ user: toSafeUser(user), token });
     } catch (error) {
       logger.error(`biometricLogin service DB_ERROR for userId ${input.userId}:`, error);
       return err('DB_ERROR');
@@ -408,7 +493,7 @@ export class AuthService {
     try {
       logger.info(`Executing forgotPassword service for email: ${input.email}`);
       const user = await userRepo.findByEmail(input.email);
-      if (!user) {
+      if (!user || !user.passwordHash || user.supabaseUserId) {
         // Return ok to prevent user enumeration
         logger.warn(`Forgot password request for non-existent email: ${input.email}`);
         return ok({ success: true });
@@ -443,7 +528,7 @@ export class AuthService {
     try {
       logger.info(`Executing resetPassword service for email: ${input.email}`);
       const user = await userRepo.findByEmail(input.email);
-      if (!user) {
+      if (!user || !user.passwordHash || user.supabaseUserId) {
         logger.warn(`resetPassword failed: User not found for email: ${input.email}`);
         return err('USER_NOT_FOUND');
       }
