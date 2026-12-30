@@ -16,6 +16,14 @@ export const authRateLimiter = rateLimit({
   },
 });
 
+export const googlePkceRateLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { code: 'TOO_MANY_REQUESTS', message: 'Too many Google verification requests. Try again later.' },
+});
+
 export const apiRateLimiter = rateLimit({
   windowMs: 1 * 60 * 1000, // 1 minute
   max: 100, // Limit each IP to 100 requests per minute
