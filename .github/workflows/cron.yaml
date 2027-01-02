@@ -1,0 +1,12 @@
+name: Cron Jobs for Vestro Backend
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check-workflow:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Print workflow status
+        run: echo "Vestro reminder workflow is running."
